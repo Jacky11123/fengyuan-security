@@ -583,7 +583,7 @@
 
 <script>
 const CONFIG = {
-  CLIENT_ID: '773530671501-77u0injdd4nkjauqvnto826f5glsg9vn.apps.googleusercontent.com',
+  CLIENT_ID: '773530671501-med8p1v3hanhg21g5k29mjb4vr93k1as.apps.googleusercontent.com',
   SHEET_ID:  '10H0ZCa6lHzPaS9gzUe4VZo-yrnub22GjrpPwAi03aGk',
   ALLOWED_DOMAIN: 'fysh.tc.edu.tw',
 };
@@ -596,7 +596,7 @@ let accessToken = null;
 function initGoogleAuth() {
   tokenClient = google.accounts.oauth2.initTokenClient({
     client_id: CONFIG.CLIENT_ID,
-    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly https://www.googleapis.com/auth/drive.readonly email profile',
+    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly email profile',
     callback: async (resp) => {
       if (resp.error) { alert('登入失敗：' + resp.error); return; }
       accessToken = resp.access_token;
@@ -659,49 +659,75 @@ function normalizeClass(value) {
     .replace(/^0+(\d+)$/, '$1');
 }
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
+
 async function loadData() {
   showLoading();
   try {
-    const base = `https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values`;
+    const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values:batchGet`;
     const headers = { Authorization: 'Bearer ' + accessToken };
+    const requestedRanges = [
+      '學生資料!A:D',  // 學號、班級、座號、姓名
+      '學生資料!H:H',  // 住址
+      '學生資料!J:J',  // 學生手機
+      '學生資料!N:N',  // 照片 Drive ID
+      '緊急聯絡人!A2:D', // 學號、聯絡人、關係、電話
+    ];
+    const params = new URLSearchParams({
+      majorDimension: 'ROWS',
+      valueRenderOption: 'FORMATTED_VALUE',
+    });
+    requestedRanges.forEach(range => params.append('ranges', range));
 
-    const fetchSheet = async (range) => {
-      const response = await fetch(`${base}/${encodeURIComponent(range)}`, { headers });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error?.message || `Google Sheets API 錯誤：${response.status}`);
-      }
-      return data;
-    };
+    const response = await fetch(`${batchUrl}?${params.toString()}`, { headers });
+    const data = await response.json();
+    if (!response.ok) {
+      throw new Error(data.error?.message || `Google Sheets API 錯誤：${response.status}`);
+    }
 
-    const [s1, s2] = await Promise.all([
-      fetchSheet('學生資料!A:O'),
-      fetchSheet('緊急聯絡人!A2:E'),
-    ]);
+    const valuesAt = (index) => data.valueRanges?.[index]?.values || [];
+    const studentCore = valuesAt(0);
+    const studentAddresses = valuesAt(1);
+    const studentMobiles = valuesAt(2);
+    const studentPhotoIds = valuesAt(3);
+    const contactRows = valuesAt(4);
 
-    const hdrs = (s1.values || [[]])[0].map(h => String(h).trim());
+    const hdrs = (studentCore[0] || []).map(h => String(h).trim());
     const gi = (k) => {
       const index = hdrs.indexOf(k);
       return index;  // -1 表示找不到，呼叫端會拿到 undefined（安全降級）
     };
 
-    allStudents = (s1.values || []).slice(1).map(r => {
+    const studentRowCount = Math.max(
+      studentCore.length,
+      studentAddresses.length,
+      studentMobiles.length,
+      studentPhotoIds.length,
+    );
+    allStudents = Array.from({ length: Math.max(0, studentRowCount - 1) }, (_, offset) => {
+      const rowIndex = offset + 1;
+      const r = studentCore[rowIndex] || [];
       const rawClass = r[gi('班級')];
       return {
-      id: String(r[gi('學號')] ?? '').trim(),
-      name: String(r[gi('姓名')] ?? '').trim(),
-      grade: normalizeGrade(r[gi('年級')], rawClass),
-      class: normalizeClass(rawClass),
-      seat: String(r[gi('座號')] ?? '').trim(),
-      photoId: String(r[gi('照片DriveID')] ?? '').trim(),
-      gender: String(r[gi('性別')] ?? '').trim(),
-      birth: String(r[gi('出生日期')] ?? '').trim(),
-      address: String(r[gi('住址')] ?? '').trim(),
-      mobile: String(r[gi('學生手機')] ?? '').trim()
+        id: String(r[gi('學號')] ?? '').trim(),
+        name: String(r[gi('姓名')] ?? '').trim(),
+        grade: normalizeGrade('', rawClass),
+        class: normalizeClass(rawClass),
+        seat: String(r[gi('座號')] ?? '').trim(),
+        address: String(studentAddresses[rowIndex]?.[0] ?? '').trim(),
+        mobile: String(studentMobiles[rowIndex]?.[0] ?? '').trim(),
+        photoId: String(studentPhotoIds[rowIndex]?.[0] ?? '').trim(),
       };
     }).filter(s => s.id && s.name);
 
-    allContacts = (s2.values || []).map(r => ({
+    allContacts = contactRows.map(r => ({
       studentId: String(r[0] ?? '').trim(),
       name: String(r[1] ?? '').trim(),
       relation: String(r[2] ?? '').trim(),
@@ -720,11 +746,17 @@ function onGradeChange() {
   const classSelect = document.getElementById('class-select');
   const classes = [...new Set(allStudents.filter(s => !g || s.grade === g).map(s => s.class))].sort((a,b) => parseInt(a)-parseInt(b));
   classSelect.innerHTML = '<option value="">班級（全部）</option>';
-  classes.forEach(c => { classSelect.innerHTML += `<option value="${c}">${c}班</option>`; });
+  classes.forEach(c => {
+    const option = document.createElement('option');
+    option.value = c;
+    option.textContent = `${c}班`;
+    classSelect.appendChild(option);
+  });
   onFilterChange();
 }
 
 function onNameInput(val) {
+  if (val) document.getElementById('id-input').value = '';
   document.getElementById('clear-btn').style.display = val ? 'block' : 'none';
   if (val.length >= 1) {
     const g = document.getElementById('grade-select').value;
@@ -737,6 +769,7 @@ function onFilterChange() {
   const g = document.getElementById('grade-select').value;
   const cls = document.getElementById('class-select').value;
   const name = document.getElementById('name-input').value;
+  if (g || cls || name) document.getElementById('id-input').value = '';
   if (g || cls || name) search(name, g, cls);
   else showHint();
 }
@@ -744,11 +777,16 @@ function onFilterChange() {
 function searchById() {
   const id = document.getElementById('id-input').value.trim();
   if (!id) return;
+  document.getElementById('name-input').value = '';
+  document.getElementById('clear-btn').style.display = 'none';
+  document.getElementById('grade-select').value = '';
+  document.getElementById('class-select').innerHTML = '<option value="">班級（請先選年級）</option>';
   renderResults(allStudents.filter(s => s.id === id));
 }
 
 function clearSearch() {
   document.getElementById('name-input').value = '';
+  document.getElementById('id-input').value = '';
   document.getElementById('clear-btn').style.display = 'none';
   document.getElementById('grade-select').value = '';
   document.getElementById('class-select').innerHTML = '<option value="">班級（請先選年級）</option>';
@@ -782,10 +820,10 @@ function renderResults(results) {
     const item = document.createElement('div');
     item.className = 'student-list-item';
     item.innerHTML = `
-      <div class="item-seat">${s.seat||'-'}</div>
+      <div class="item-seat">${escapeHtml(s.seat || '-')}</div>
       <div class="item-info">
-        <div class="item-name">${s.name}</div>
-        <div class="item-meta">高${s.grade} ${s.class}班 · ${s.id}</div>
+        <div class="item-name">${escapeHtml(s.name)}</div>
+        <div class="item-meta">高${escapeHtml(s.grade)} ${escapeHtml(s.class)}班 · ${escapeHtml(s.id)}</div>
       </div>
       <div class="item-arrow">›</div>`;
     item.onclick = () => showDetail(s);
@@ -796,31 +834,31 @@ function renderResults(results) {
 
 function buildFullCard(s) {
   const contacts = allContacts.filter(c => c.studentId === s.id);
-  const photoSrc = s.photoId ? `https://lh3.googleusercontent.com/d/${s.photoId}=w300` : '';
+  const photoSrc = s.photoId ? `https://lh3.googleusercontent.com/d/${encodeURIComponent(s.photoId)}=w300` : '';
   const photoHtml = photoSrc
-    ? `<img src="${photoSrc}" alt="${s.name}" onerror="this.outerHTML='<div class=no-photo>👤</div>'">`
+    ? `<img src="${escapeHtml(photoSrc)}" alt="${escapeHtml(s.name)}" onerror="this.outerHTML='<div class=no-photo>👤</div>'">`
     : `<div class="no-photo">👤</div>`;
   const contactHtml = contacts.length
     ? contacts.map(c => `
         <div class="contact-row">
-          <div class="contact-name">${c.name}<span class="contact-relation">${c.relation||'家長'}</span></div>
-          <div class="contact-phone">📞 ${c.phone}</div>
+          <div class="contact-name">${escapeHtml(c.name)}<span class="contact-relation">${escapeHtml(c.relation || '家長')}</span></div>
+          <div class="contact-phone">📞 ${escapeHtml(c.phone)}</div>
         </div>`).join('')
     : `<div class="no-contact">無緊急聯絡人資料</div>`;
   return `
     <div class="student-full-card">
       <div class="photo-wrap">
         ${photoHtml}
-        <div class="student-name-header">${s.name}</div>
-        <div class="student-badge">高${s.grade} ${s.class}班 ${s.seat}號</div>
+        <div class="student-name-header">${escapeHtml(s.name)}</div>
+        <div class="student-badge">高${escapeHtml(s.grade)} ${escapeHtml(s.class)}班 ${escapeHtml(s.seat)}號</div>
       </div>
       <div class="info-block">
         <div class="section-title">基本資料</div>
-        <div class="info-row"><div class="info-label">學號</div><div class="info-value">${s.id}</div></div>
-        <div class="info-row"><div class="info-label">年級班級</div><div class="info-value">高${s.grade} ${s.class}班</div></div>
-        <div class="info-row"><div class="info-label">座號</div><div class="info-value">${s.seat} 號</div></div>
-        ${s.address ? `<div class="info-row"><div class="info-label">住址</div><div class="info-value">${s.address}</div></div>` : ''}
-        ${s.mobile ? `<div class="info-row"><div class="info-label">學生手機</div><div class="info-value">${s.mobile}</div></div>` : ''}
+        <div class="info-row"><div class="info-label">學號</div><div class="info-value">${escapeHtml(s.id)}</div></div>
+        <div class="info-row"><div class="info-label">年級班級</div><div class="info-value">高${escapeHtml(s.grade)} ${escapeHtml(s.class)}班</div></div>
+        <div class="info-row"><div class="info-label">座號</div><div class="info-value">${escapeHtml(s.seat)} 號</div></div>
+        ${s.address ? `<div class="info-row"><div class="info-label">住址</div><div class="info-value">${escapeHtml(s.address)}</div></div>` : ''}
+        ${s.mobile ? `<div class="info-row"><div class="info-label">學生手機</div><div class="info-value">${escapeHtml(s.mobile)}</div></div>` : ''}
         <div class="section-title">緊急聯絡人</div>
         ${contactHtml}
       </div>
@@ -850,7 +888,7 @@ function showHint() {
   document.getElementById('results-section').innerHTML = `<div class="state-msg"><div class="state-icon">🔍</div><div class="state-text">請輸入姓名、學號<br>或選擇年級班級</div></div>`;
 }
 function showError(msg) {
-  document.getElementById('results-section').innerHTML = `<div class="error-msg">⚠️ ${msg}</div>`;
+  document.getElementById('results-section').innerHTML = `<div class="error-msg">⚠️ ${escapeHtml(msg)}</div>`;
 }
 
 // ── 滑動手勢 ──

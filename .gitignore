@@ -1,0 +1,29 @@
+# Credentials and local configuration
+credentials.json
+client_secret*.json
+*.secret
+*.local
+.env
+.env.*
+index.test.html
+
+# Student data and identity-bearing files
+photos/
+參考資料/
+*.xlsx
+*.xls
+*.csv
+*.pdf
+*.docx
+*.jpg
+*.jpeg
+*.png
+
+# Backups and local tooling
+backup/
+backups/
+*.bak
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
