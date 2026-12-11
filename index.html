@@ -519,7 +519,7 @@
     </svg>
     使用學校 Google 帳號登入
   </button>
-  <div class="login-notice">僅限 @fysh.tc.edu.tw 帳號</div>
+  <div class="login-notice" id="login-notice">僅限 @fysh.tc.edu.tw 帳號</div>
 </div>
 
 <!-- 主系統 -->
@@ -592,38 +592,153 @@ let allStudents = [];
 let allContacts = [];
 let tokenClient;
 let accessToken = null;
+let tokenExpiresAt = 0;
+let authMode = 'login'; // 'login' | 'refresh'
+let refreshPromise = null;
+let refreshResolve = null;
+
+const LOGIN_NOTICE_DEFAULT = '僅限 @fysh.tc.edu.tw 帳號';
+
+function setAccessToken(resp) {
+  accessToken = resp.access_token;
+  const ttlSeconds = Number(resp.expires_in) || 3600;
+  tokenExpiresAt = Date.now() + ttlSeconds * 1000;
+}
+
+function setLoginNotice(msg) {
+  const el = document.getElementById('login-notice');
+  if (el) el.textContent = msg;
+}
+
+// 清除所有已載入的個資與畫面殘留，回到乾淨的登入畫面（共用電腦安全）
+function clearSessionData() {
+  allStudents = [];
+  allContacts = [];
+  accessToken = null;
+  tokenExpiresAt = 0;
+  document.getElementById('user-name').textContent = '';
+  document.getElementById('name-input').value = '';
+  document.getElementById('id-input').value = '';
+  document.getElementById('clear-btn').style.display = 'none';
+  document.getElementById('grade-select').value = '';
+  const classSelect = document.getElementById('class-select');
+  classSelect.innerHTML = '<option value="">班級（請先選年級）</option>';
+  classSelect.value = '';
+  document.getElementById('detail-content').innerHTML = '';
+  document.getElementById('detail-view').style.display = 'none';
+  document.getElementById('search-view').style.display = 'block';
+  document.getElementById('back-btn').style.display = 'none';
+  document.getElementById('header-title').textContent = '校安查詢系統';
+  showHint();
+  document.getElementById('app').style.display = 'none';
+  document.getElementById('login-screen').style.display = 'flex';
+}
+
+function revokeToken(token) {
+  if (token && window.google?.accounts?.oauth2?.revoke) {
+    google.accounts.oauth2.revoke(token, () => {});
+  }
+}
+
+function signOut() {
+  const token = accessToken;
+  clearSessionData();
+  setLoginNotice(LOGIN_NOTICE_DEFAULT);
+  revokeToken(token);
+}
+
+function sessionExpired() {
+  const token = accessToken;
+  clearSessionData();
+  setLoginNotice('登入已逾時，請重新登入');
+  revokeToken(token);
+}
+
+function settleRefresh(ok) {
+  if (refreshResolve) refreshResolve(ok);
+  refreshResolve = null;
+  refreshPromise = null;
+  authMode = 'login';
+}
+
+// token 接近到期或已失效時，靜默重新授權一次
+function ensureFreshToken(force = false) {
+  if (!force && accessToken && Date.now() < tokenExpiresAt - 60000) {
+    return Promise.resolve(true);
+  }
+  if (!tokenClient) return Promise.resolve(false);
+  if (refreshPromise) return refreshPromise;
+  authMode = 'refresh';
+  refreshPromise = new Promise((resolve) => { refreshResolve = resolve; });
+  tokenClient.requestAccessToken({ prompt: '' });
+  return refreshPromise;
+}
+
+// 帶授權的 fetch：遇到 401 時靜默換新 token 後重試一次
+async function authorizedFetch(url) {
+  await ensureFreshToken(false);
+  let response = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
+  if (response.status !== 401) return response;
+  const refreshed = await ensureFreshToken(true);
+  if (!refreshed) throw new Error('SESSION_EXPIRED');
+  response = await fetch(url, { headers: { Authorization: 'Bearer ' + accessToken } });
+  if (response.status === 401) throw new Error('SESSION_EXPIRED');
+  return response;
+}
+
+async function fetchUserProfile() {
+  const r = await authorizedFetch('https://www.googleapis.com/oauth2/v3/userinfo');
+  if (!r.ok) throw new Error('USERINFO_' + r.status);
+  const profile = await r.json();
+  if (!profile || !profile.email) throw new Error('USERINFO_NO_EMAIL');
+  return profile;
+}
 
 function initGoogleAuth() {
   tokenClient = google.accounts.oauth2.initTokenClient({
     client_id: CONFIG.CLIENT_ID,
     scope: 'https://www.googleapis.com/auth/spreadsheets.readonly email profile',
     callback: async (resp) => {
-      if (resp.error) { alert('登入失敗：' + resp.error); return; }
-      accessToken = resp.access_token;
-      const profile = await fetchUserProfile();
-      if (!profile.email.endsWith('@' + CONFIG.ALLOWED_DOMAIN)) {
-        alert('僅限學校帳號（@' + CONFIG.ALLOWED_DOMAIN + '）登入');
-        signOut(); return;
+      if (authMode === 'refresh') {
+        if (resp.error || !resp.access_token) {
+          console.error('Token refresh failed:', resp.error || 'no access token');
+          settleRefresh(false);
+          return;
+        }
+        setAccessToken(resp);
+        settleRefresh(true);
+        return;
       }
-      document.getElementById('user-name').textContent = profile.name || profile.email.split('@')[0];
-      document.getElementById('login-screen').style.display = 'none';
-      document.getElementById('app').style.display = 'block';
-      await loadData();
+      if (resp.error || !resp.access_token) {
+        console.error('Login failed:', resp.error || 'no access token');
+        alert('登入失敗，請再試一次。');
+        return;
+      }
+      setAccessToken(resp);
+      try {
+        const profile = await fetchUserProfile();
+        if (!profile.email.endsWith('@' + CONFIG.ALLOWED_DOMAIN)) {
+          alert('僅限學校帳號（@' + CONFIG.ALLOWED_DOMAIN + '）登入');
+          signOut(); return;
+        }
+        document.getElementById('user-name').textContent = profile.name || profile.email.split('@')[0];
+        setLoginNotice(LOGIN_NOTICE_DEFAULT);
+        document.getElementById('login-screen').style.display = 'none';
+        document.getElementById('app').style.display = 'block';
+        await loadData();
+      } catch (e) {
+        console.error(e);
+        if (e.message === 'SESSION_EXPIRED') { sessionExpired(); return; }
+        alert('登入失敗，請再試一次。');
+        signOut();
+      }
     },
   });
 }
 
-function signIn() { tokenClient.requestAccessToken({ prompt: 'select_account' }); }
-function signOut() {
-  google.accounts.oauth2.revoke(accessToken, () => {
-    accessToken = null;
-    document.getElementById('login-screen').style.display = 'flex';
-    document.getElementById('app').style.display = 'none';
-  });
-}
-async function fetchUserProfile() {
-  const r = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + accessToken } });
-  return r.json();
+function signIn() {
+  authMode = 'login';
+  tokenClient.requestAccessToken({ prompt: 'select_account' });
 }
 
 function normalizeGrade(value, classValue = '') {
@@ -672,7 +787,6 @@ async function loadData() {
   showLoading();
   try {
     const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values:batchGet`;
-    const headers = { Authorization: 'Bearer ' + accessToken };
     const requestedRanges = [
       '學生資料!A:D',  // 學號、班級、座號、姓名
       '學生資料!H:H',  // 住址
@@ -686,11 +800,11 @@ async function loadData() {
     });
     requestedRanges.forEach(range => params.append('ranges', range));
 
-    const response = await fetch(`${batchUrl}?${params.toString()}`, { headers });
-    const data = await response.json();
+    const response = await authorizedFetch(`${batchUrl}?${params.toString()}`);
     if (!response.ok) {
-      throw new Error(data.error?.message || `Google Sheets API 錯誤：${response.status}`);
+      throw new Error('SHEETS_' + response.status);
     }
+    const data = await response.json();
 
     const valuesAt = (index) => data.valueRanges?.[index]?.values || [];
     const studentCore = valuesAt(0);
@@ -737,7 +851,8 @@ async function loadData() {
     showHint();
   } catch(e) {
     console.error(e);
-    showError(`資料載入失敗：${e.message || '請重新整理頁面。'}`);
+    if (e.message === 'SESSION_EXPIRED') { sessionExpired(); return; }
+    showError('資料載入失敗，請稍後再試或重新登入。');
   }
 }
 
