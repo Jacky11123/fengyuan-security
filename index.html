@@ -519,7 +519,7 @@
     </svg>
     使用學校 Google 帳號登入
   </button>
-  <div class="login-notice">僅限 @fysh.tc.edu.tw 帳號</div>
+  <div class="login-notice" id="login-notice">僅限 @fysh.tc.edu.tw 帳號</div>
 </div>
 
 <!-- 主系統 -->
@@ -590,41 +590,230 @@ const CONFIG = {
 
 let allStudents = [];
 let allContacts = [];
-let tokenClient;
-let accessToken = null;
+let session = null;
+const LOGIN_NOTICE_DEFAULT = '僅限 @fysh.tc.edu.tw 帳號';
+const EXPIRED_NOTICE = '登入已逾時，請重新登入';
+const OAUTH_SCOPE = 'https://www.googleapis.com/auth/spreadsheets.readonly email profile';
 
-function initGoogleAuth() {
-  tokenClient = google.accounts.oauth2.initTokenClient({
-    client_id: CONFIG.CLIENT_ID,
-    scope: 'https://www.googleapis.com/auth/spreadsheets.readonly email profile',
-    callback: async (resp) => {
-      if (resp.error) { alert('登入失敗：' + resp.error); return; }
-      accessToken = resp.access_token;
-      const profile = await fetchUserProfile();
-      if (!profile.email.endsWith('@' + CONFIG.ALLOWED_DOMAIN)) {
-        alert('僅限學校帳號（@' + CONFIG.ALLOWED_DOMAIN + '）登入');
-        signOut(); return;
+function setLoginNotice(msg) {
+  document.getElementById('login-notice').textContent = msg;
+}
+
+function clearSessionData() {
+  const old = session;
+  session = null;
+  if (old) {
+    clearTimeout(old.expiryTimer);
+    old.controller.abort();
+    old.grant = null;
+    old.profile = null;
+    old.refreshPromise = null;
+  }
+  allStudents = [];
+  allContacts = [];
+  document.getElementById('user-name').textContent = '';
+  document.getElementById('name-input').value = '';
+  document.getElementById('id-input').value = '';
+  document.getElementById('clear-btn').style.display = 'none';
+  document.getElementById('grade-select').value = '';
+  const classSelect = document.getElementById('class-select');
+  classSelect.innerHTML = '<option value="">班級（請先選年級）</option>';
+  classSelect.value = '';
+  document.getElementById('detail-content').innerHTML = '';
+  document.getElementById('detail-view').style.display = 'none';
+  document.getElementById('search-view').style.display = 'block';
+  document.getElementById('back-btn').style.display = 'none';
+  document.getElementById('header-title').textContent = '校安查詢系統';
+  showHint();
+  document.getElementById('app').style.display = 'none';
+  document.getElementById('login-screen').style.display = 'flex';
+}
+
+function endSession(notice, revoke = true) {
+  const token = session?.grant?.token;
+  clearSessionData();
+  setLoginNotice(notice);
+  if (revoke && token) {
+    try { window.google?.accounts?.oauth2?.revoke(token, () => {}); }
+    catch (error) { console.error('Token revoke failed:', error); }
+  }
+}
+
+function signOut() { endSession(LOGIN_NOTICE_DEFAULT); }
+
+function requireCurrent(current) {
+  if (!current || session !== current) throw new Error('SESSION_ENDED');
+  if (current.grant && Date.now() >= current.grant.expiresAt) {
+    endSession(EXPIRED_NOTICE);
+    throw new Error('SESSION_EXPIRED');
+  }
+}
+
+function allowSearch() {
+  if (!session?.profile || !session.grant) return false;
+  try { requireCurrent(session); return true; }
+  catch { return false; }
+}
+
+function installGrant(current, grant) {
+  requireCurrent(current);
+  if (Date.now() >= grant.expiresAt) throw new Error('SESSION_EXPIRED');
+  clearTimeout(current.expiryTimer);
+  current.grant = grant;
+  const check = () => {
+    if (session !== current || current.grant !== grant) return;
+    const remaining = grant.expiresAt - Date.now();
+    if (remaining <= 0) endSession(EXPIRED_NOTICE);
+    else current.expiryTimer = setTimeout(check, Math.min(remaining, 2147483647));
+  };
+  check();
+}
+
+function requestGrant(current, isRefresh) {
+  return new Promise((resolve, reject) => {
+    const signal = current.controller.signal;
+    let settled = false;
+    let timer;
+    function finish(error, grant) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      if (error) reject(error);
+      else resolve(grant);
+    }
+    const onAbort = () => finish(new Error('SESSION_ENDED'));
+    if (signal.aborted) { onAbort(); return; }
+    signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => finish(new Error('OAUTH_TIMEOUT')), isRefresh ? 12000 : 60000);
+
+    try {
+      // Each request owns its callbacks. Old callbacks cannot change newer sessions.
+      const client = window.google.accounts.oauth2.initTokenClient({
+        client_id: CONFIG.CLIENT_ID,
+        scope: OAUTH_SCOPE,
+        ...(isRefresh ? { login_hint: current.profile.sub } : {}),
+        callback: (resp) => {
+          const seconds = Number(resp?.expires_in);
+          const expiresAt = Date.now() + seconds * 1000;
+          if (resp?.error || typeof resp?.access_token !== 'string' || !resp.access_token ||
+              seconds <= 0 || !Number.isSafeInteger(expiresAt)) {
+            console.error('OAuth request failed:', resp?.error || 'invalid token or expiry');
+            finish(new Error('OAUTH_RESPONSE'));
+            return;
+          }
+          finish(null, { token: resp.access_token, expiresAt });
+        },
+        error_callback: (error) => {
+          console.error('OAuth popup failed:', error?.type);
+          finish(new Error('OAUTH_POPUP'));
+        }
+      });
+      client.requestAccessToken({ prompt: isRefresh ? 'none' : 'select_account' });
+    } catch (error) {
+      console.error('OAuth request failed:', error);
+      finish(new Error('OAUTH_REQUEST'));
+    }
+  });
+}
+
+async function fetchWithGrant(url, current, grant) {
+  requireCurrent(current);
+  if (Date.now() >= grant.expiresAt) throw new Error('SESSION_EXPIRED');
+  const response = await fetch(url, {
+    headers: { Authorization: 'Bearer ' + grant.token },
+    signal: current.controller.signal,
+    cache: 'no-store',
+  });
+  requireCurrent(current);
+  return response;
+}
+
+async function fetchUserProfile(current, grant) {
+  const response = await fetchWithGrant('https://www.googleapis.com/oauth2/v3/userinfo', current, grant);
+  if (!response.ok) throw new Error(response.status === 401 ? 'SESSION_EXPIRED' : 'USERINFO_' + response.status);
+  const profile = await response.json();
+  requireCurrent(current);
+  if (typeof profile?.email !== 'string' || !profile.email ||
+      typeof profile?.sub !== 'string' || !profile.sub || profile.email_verified !== true) {
+    throw new Error('USERINFO_INVALID');
+  }
+  return profile;
+}
+
+function renewOnce(current, rejectedGrant) {
+  requireCurrent(current);
+  if (current.refreshPromise) return current.refreshPromise;
+  if (current.grant !== rejectedGrant) return Promise.resolve(current.grant);
+  current.refreshPromise = (async () => {
+    try {
+      const grant = await requestGrant(current, true);
+      const profile = await fetchUserProfile(current, grant);
+      if (profile.sub !== current.profile.sub ||
+          profile.email.toLowerCase() !== current.profile.email.toLowerCase()) {
+        throw new Error('OAUTH_ACCOUNT_CHANGED');
       }
-      document.getElementById('user-name').textContent = profile.name || profile.email.split('@')[0];
-      document.getElementById('login-screen').style.display = 'none';
-      document.getElementById('app').style.display = 'block';
-      await loadData();
-    },
-  });
+      installGrant(current, grant);
+      return grant;
+    } catch (error) {
+      if (session === current) endSession(EXPIRED_NOTICE);
+      throw error;
+    } finally {
+      current.refreshPromise = null;
+    }
+  })();
+  return current.refreshPromise;
 }
 
-function signIn() { tokenClient.requestAccessToken({ prompt: 'select_account' }); }
-function signOut() {
-  google.accounts.oauth2.revoke(accessToken, () => {
-    accessToken = null;
-    document.getElementById('login-screen').style.display = 'flex';
-    document.getElementById('app').style.display = 'none';
-  });
+async function authorizedFetch(url, current) {
+  requireCurrent(current);
+  const firstGrant = current.grant;
+  const response = await fetchWithGrant(url, current, firstGrant);
+  if (response.status !== 401) return response;
+
+  const grant = await renewOnce(current, firstGrant);
+  const retry = await fetchWithGrant(url, current, grant);
+  if (retry.status === 401) {
+    endSession(EXPIRED_NOTICE);
+    throw new Error('SESSION_EXPIRED');
+  }
+  return retry;
 }
-async function fetchUserProfile() {
-  const r = await fetch('https://www.googleapis.com/oauth2/v3/userinfo', { headers: { Authorization: 'Bearer ' + accessToken } });
-  return r.json();
+
+async function signIn() {
+  if (session) return;
+  const current = { controller: new AbortController(), grant: null, profile: null,
+    expiryTimer: null, refreshPromise: null };
+  session = current;
+  setLoginNotice('登入中…');
+  try {
+    const grant = await requestGrant(current, false);
+    installGrant(current, grant);
+    const profile = await fetchUserProfile(current, grant);
+    if (!profile.email.toLowerCase().endsWith('@' + CONFIG.ALLOWED_DOMAIN)) {
+      endSession('僅限學校帳號登入。');
+      return;
+    }
+    current.profile = profile;
+    document.getElementById('user-name').textContent = profile.name || profile.email.split('@')[0];
+    setLoginNotice(LOGIN_NOTICE_DEFAULT);
+    document.getElementById('login-screen').style.display = 'none';
+    document.getElementById('app').style.display = 'block';
+    await loadData(current);
+  } catch (error) {
+    if (session !== current) return;
+    console.error('Login failed:', error);
+    endSession(error.message === 'SESSION_EXPIRED' ? EXPIRED_NOTICE : '登入失敗，請再試一次。');
+  }
 }
+
+window.addEventListener('pagehide', () => {
+  if (session) endSession(LOGIN_NOTICE_DEFAULT, false);
+});
+window.addEventListener('pageshow', allowSearch);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) allowSearch();
+});
 
 function normalizeGrade(value, classValue = '') {
   const text = String(value ?? '').trim();
@@ -668,11 +857,11 @@ function escapeHtml(value) {
     .replace(/'/g, '&#039;');
 }
 
-async function loadData() {
+async function loadData(current) {
+  requireCurrent(current);
   showLoading();
   try {
     const batchUrl = `https://sheets.googleapis.com/v4/spreadsheets/${CONFIG.SHEET_ID}/values:batchGet`;
-    const headers = { Authorization: 'Bearer ' + accessToken };
     const requestedRanges = [
       '學生資料!A:D',  // 學號、班級、座號、姓名
       '學生資料!H:H',  // 住址
@@ -686,11 +875,12 @@ async function loadData() {
     });
     requestedRanges.forEach(range => params.append('ranges', range));
 
-    const response = await fetch(`${batchUrl}?${params.toString()}`, { headers });
-    const data = await response.json();
+    const response = await authorizedFetch(`${batchUrl}?${params.toString()}`, current);
     if (!response.ok) {
-      throw new Error(data.error?.message || `Google Sheets API 錯誤：${response.status}`);
+      throw new Error('SHEETS_' + response.status);
     }
+    const data = await response.json();
+    requireCurrent(current);
 
     const valuesAt = (index) => data.valueRanges?.[index]?.values || [];
     const studentCore = valuesAt(0);
@@ -736,12 +926,15 @@ async function loadData() {
 
     showHint();
   } catch(e) {
+    if (session !== current) return;
     console.error(e);
-    showError(`資料載入失敗：${e.message || '請重新整理頁面。'}`);
+    if (e.message === 'SESSION_EXPIRED') { endSession(EXPIRED_NOTICE); return; }
+    showError('資料載入失敗，請稍後再試或重新登入。');
   }
 }
 
 function onGradeChange() {
+  if (!allowSearch()) return;
   const g = document.getElementById('grade-select').value;
   const classSelect = document.getElementById('class-select');
   const classes = [...new Set(allStudents.filter(s => !g || s.grade === g).map(s => s.class))].sort((a,b) => parseInt(a)-parseInt(b));
@@ -756,6 +949,7 @@ function onGradeChange() {
 }
 
 function onNameInput(val) {
+  if (!allowSearch()) return;
   if (val) document.getElementById('id-input').value = '';
   document.getElementById('clear-btn').style.display = val ? 'block' : 'none';
   if (val.length >= 1) {
@@ -766,6 +960,7 @@ function onNameInput(val) {
 }
 
 function onFilterChange() {
+  if (!allowSearch()) return;
   const g = document.getElementById('grade-select').value;
   const cls = document.getElementById('class-select').value;
   const name = document.getElementById('name-input').value;
@@ -775,6 +970,7 @@ function onFilterChange() {
 }
 
 function searchById() {
+  if (!allowSearch()) return;
   const id = document.getElementById('id-input').value.trim();
   if (!id) return;
   document.getElementById('name-input').value = '';
@@ -785,6 +981,7 @@ function searchById() {
 }
 
 function clearSearch() {
+  if (!allowSearch()) return;
   document.getElementById('name-input').value = '';
   document.getElementById('id-input').value = '';
   document.getElementById('clear-btn').style.display = 'none';
@@ -794,6 +991,7 @@ function clearSearch() {
 }
 
 function search(name, grade, cls) {
+  if (!allowSearch()) return;
   const results = allStudents.filter(s => {
     return (!name || s.name.includes(name)) &&
            (!grade || s.grade === grade) &&
@@ -867,6 +1065,7 @@ function buildFullCard(s) {
 }
 
 function showDetail(s) {
+  if (!allowSearch()) return;
   document.getElementById('search-view').style.display = 'none';
   document.getElementById('detail-view').style.display = 'block';
   document.getElementById('back-btn').style.display = 'block';
@@ -875,6 +1074,7 @@ function showDetail(s) {
 }
 
 function goBack() {
+  if (!allowSearch()) return;
   document.getElementById('detail-view').style.display = 'none';
   document.getElementById('search-view').style.display = 'block';
   document.getElementById('back-btn').style.display = 'none';
@@ -912,6 +1112,7 @@ function showError(msg) {
   document.addEventListener("touchend", (e) => {
     const diffX = e.changedTouches[0].clientX - startX;
     const diffY = Math.abs(e.changedTouches[0].clientY - startY);
+    if (!allowSearch()) return;
     const detailVisible = document.getElementById("detail-view").style.display !== "none";
     const searchVisible = document.getElementById("search-view").style.display !== "none";
 
@@ -945,7 +1146,6 @@ function showError(msg) {
   }, { passive: true });
 })();
 
-window.onload = () => { initGoogleAuth(); };
 </script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </body>
